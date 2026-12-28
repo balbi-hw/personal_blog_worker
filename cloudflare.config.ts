@@ -14,6 +14,7 @@ export default defineConfig({
 		},
 		env: {
 			WORLD: bindings.text("World"),
+			POSTS: bindings.d1({ id: "0a9f24f5-1f2f-436a-bffc-67b6cb8a2b69", name: "personal-blog" }),
 		},
 	},
 });
