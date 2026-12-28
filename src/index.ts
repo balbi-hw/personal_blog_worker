@@ -1,18 +1,66 @@
 import { env } from "cloudflare:workers";
-import { escape, page, postForm, postList, renderPost, type Post } from "./views";
+import {
+	escape,
+	page,
+	postForm,
+	postList,
+	profileForm,
+	renderArchive,
+	renderPost,
+	type Post,
+} from "./views";
+
+import { defaultProfile, isCategory, type Profile } from "./archive";
 
 type PostSummary = Pick<Post, "slug" | "title" | "published_on">;
 
-async function listPosts(): Promise<PostSummary[]> {
-	const { results } = await env.POSTS.prepare(
-		"SELECT slug, title, published_on FROM posts ORDER BY published_on DESC, slug DESC",
-	).all<PostSummary>();
-	return results;
+async function listPosts(category = ""): Promise<PostSummary[]> {
+	const query = "SELECT slug, title, published_on FROM posts";
+	const sort = "ORDER BY published_on DESC, slug DESC";
+	const statement = category
+		? env.POSTS.prepare(`${query} WHERE category = ? ${sort}`).bind(category)
+		: env.POSTS.prepare(`${query} ${sort}`);
+	return (await statement.all<PostSummary>()).results;
 }
 
+async function getProfile(): Promise<Profile> {
+	return (
+		(await env.POSTS.prepare(
+			"SELECT name, description, intro, photo_url FROM archive_profile WHERE id = 1",
+		).first<Profile>()) ?? defaultProfile
+	);
+}
+
+async function saveProfile(request: Request, url: URL): Promise<Response> {
+	const data = await request.formData().catch(() => null);
+	if (!data) return new Response("소개 양식을 읽을 수 없습니다.", { status: 400 });
+	const profile: Profile = {
+		name: readField(data, "name"),
+		description: readField(data, "description"),
+		intro: readField(data, "intro"),
+		photo_url: readField(data, "photo_url"),
+	};
+	if (
+		!profile.name ||
+		profile.name.length > 80 ||
+		profile.description.length > 200 ||
+		profile.intro.length > 3000 ||
+		profile.photo_url.length > 2048 ||
+		(profile.photo_url && URL.parse(profile.photo_url)?.protocol !== "https:")
+	) {
+		return profileForm(profile, "이름과 글자 수를 확인하고, 사진에는 HTTPS 주소를 입력해 주세요.");
+	}
+	await env.POSTS.prepare(
+		"INSERT INTO archive_profile (id, name, description, intro, photo_url) VALUES (1, ?, ?, ?, ?) " +
+			"ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, intro = excluded.intro, photo_url = excluded.photo_url",
+	)
+		.bind(profile.name, profile.description, profile.intro, profile.photo_url)
+		.run();
+	return Response.redirect(new URL("/", url).href, 303);
+}
 function findPost(slug: string): Promise<Post | null> {
 	return env.POSTS.prepare(
-		"SELECT slug, title, body, source_url, published_on FROM posts WHERE slug = ?",
+		"SELECT slug, title, body, source_url, published_on, category FROM posts WHERE slug = ?",
 	)
 		.bind(slug)
 		.first<Post>();
@@ -71,16 +119,17 @@ async function savePost(request: Request, url: URL, slug?: string): Promise<Resp
 		body: readField(data, "body"),
 		source_url: readField(data, "source_url"),
 		published_on: readField(data, "published_on"),
+		category: readField(data, "category"),
 	};
 
-	if (!validPost(post))
+	if (!validPost(post) || (post.category && !isCategory(post.category)))
 		return postForm(post, slug !== undefined, "제목, 날짜, 본문과 원문 URL을 확인해 주세요.", 400);
 
 	const statement = slug
-		? "UPDATE posts SET title = ?, body = ?, source_url = ?, published_on = ? WHERE slug = ?"
-		: "INSERT INTO posts (title, body, source_url, published_on, slug) VALUES (?, ?, ?, ?, ?)";
+		? "UPDATE posts SET title = ?, body = ?, source_url = ?, published_on = ?, category = ? WHERE slug = ?"
+		: "INSERT INTO posts (title, body, source_url, published_on, category, slug) VALUES (?, ?, ?, ?, ?, ?)";
 	const result = await env.POSTS.prepare(statement)
-		.bind(post.title, post.body, post.source_url, post.published_on, post.slug)
+		.bind(post.title, post.body, post.source_url, post.published_on, post.category ?? "", post.slug)
 		.run();
 	if (!result.meta.changes) return notFound();
 	return Response.redirect(new URL(`/posts/${post.slug}`, url).href, 303);
@@ -94,11 +143,16 @@ async function admin(request: Request, url: URL): Promise<Response> {
 		return new Response("Forbidden", { status: 403 });
 	}
 
+	if (pathname === "/admin/profile") {
+		if (request.method === "GET") return profileForm(await getProfile());
+		if (request.method === "POST") return saveProfile(request, url);
+	}
+
 	if (request.method === "GET" && pathname === "/admin") {
 		return page(
 			"글 관리",
 			`<section class="admin"><h1>글 관리</h1>
-<p><a class="button" href="/admin/posts/new">새 글</a></p>${postList(await listPosts(), true)}</section>`,
+<p class="actions"><a class="button" href="/admin/posts/new">새 글</a><a href="/admin/profile">소개 편집</a></p>${postList(await listPosts(), true)}</section>`,
 			200,
 			true,
 		);
@@ -149,12 +203,10 @@ export default {
 		if (pathname === "/admin" || pathname.startsWith("/admin/")) return admin(request, url);
 
 		if (request.method === "GET" && pathname === "/") {
-			return page(
-				"홈",
-				`<header class="hero"><h1>일본어 독해 노트</h1>
-<p>일본어로 읽은 IT·비즈니스 기사와 공부한 표현을 기록합니다.</p></header>
-<section aria-labelledby="recent"><h2 id="recent">최근 글</h2>${postList(await listPosts())}</section>`,
-			);
+			const selection = url.searchParams.get("category") ?? "";
+			const category = isCategory(selection) ? selection : "";
+			const [posts, profile] = await Promise.all([listPosts(category), getProfile()]);
+			return renderArchive(posts, profile, category);
 		}
 
 		const postPath = /^\/posts\/([a-z0-9-]+)$/.exec(pathname);
