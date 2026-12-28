@@ -1,83 +1,167 @@
 import { env } from "cloudflare:workers";
-import MarkdownIt from "markdown-it";
+import { escape, page, postForm, postList, renderPost, type Post } from "./views";
 
-const markdown = new MarkdownIt({ html: false });
+type PostSummary = Pick<Post, "slug" | "title" | "published_on">;
 
-interface Post {
-	title: string;
-	body: string;
-	source_url: string;
-	published_on: string;
+async function listPosts(): Promise<PostSummary[]> {
+	const { results } = await env.POSTS.prepare(
+		"SELECT slug, title, published_on FROM posts ORDER BY published_on DESC, slug DESC",
+	).all<PostSummary>();
+	return results;
 }
 
-function renderPost(post: Post): Response {
-	const title = markdown.utils.escapeHtml(post.title);
-	const source = markdown.utils.escapeHtml(post.source_url);
-	const date = markdown.utils.escapeHtml(post.published_on);
-	const sourceLink = /^https?:\/\//i.test(post.source_url)
-		? `<a href="${source}">원문 기사</a>`
-		: "";
-	const body = post.body
-		.replace(/%%[\s\S]*?%%/g, "")
-		.replace(/\[\[([^\]\n]+)\]\]/g, (_, target: string) => target.split("|").pop()?.split("/").pop() ?? "");
+function findPost(slug: string): Promise<Post | null> {
+	return env.POSTS.prepare(
+		"SELECT slug, title, body, source_url, published_on FROM posts WHERE slug = ?",
+	)
+		.bind(slug)
+		.first<Post>();
+}
 
-	return new Response(`<!doctype html>
-<html lang="ko">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title>
-<style>
-body { margin: 0 auto; max-width: 52rem; padding: 2rem 1rem 4rem; font: 1rem/1.75 system-ui, sans-serif; color: #20252b; }
-h1, h2, h3 { line-height: 1.35; }
-article { overflow-wrap: anywhere; }
-a { color: #24558c; }
-blockquote { margin-inline: 0; padding-inline-start: 1rem; border-inline-start: 3px solid #ccc; }
-table { display: block; overflow-x: auto; border-collapse: collapse; }
-th, td { padding: .35rem .65rem; border: 1px solid #ccc; }
-pre { overflow-x: auto; }
-</style>
-</head>
-<body><main><article>
-<header><h1>${title}</h1><p><time datetime="${date}">${date}</time> · ${sourceLink}</p></header>
-${markdown.render(body)}
-</article></main></body>
-</html>`, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+function notFound(): Response {
+	return page(
+		"글을 찾을 수 없습니다",
+		'<section class="article"><h1>글을 찾을 수 없습니다</h1><a href="/">글 목록으로</a></section>',
+		404,
+	);
+}
+
+function adminAuthorization(request: Request): Response | null {
+	const { ADMIN_PASSWORD } = env as typeof env & { ADMIN_PASSWORD?: string };
+	if (!ADMIN_PASSWORD) return new Response("관리자 설정이 필요합니다.", { status: 503 });
+	const bytes = new TextEncoder().encode(`admin:${ADMIN_PASSWORD}`);
+	const expected = new TextEncoder().encode(`Basic ${btoa(String.fromCharCode(...bytes))}`);
+	const provided = new TextEncoder().encode(request.headers.get("Authorization") ?? "");
+	if (expected.length === provided.length && crypto.subtle.timingSafeEqual(expected, provided))
+		return null;
+	return new Response("관리자 인증이 필요합니다.", {
+		status: 401,
+		headers: {
+			"WWW-Authenticate": 'Basic realm="Blog administration", charset="UTF-8"',
+			"Cache-Control": "no-store",
+		},
+	});
+}
+
+function readField(data: FormData, name: string): string {
+	const value = data.get(name);
+	return typeof value === "string" ? value.trim() : "";
+}
+
+function validPost(post: Post): boolean {
+	const { title, body, source_url, published_on } = post;
+	if (!title || title.length > 300 || !body || body.length > 100000 || source_url.length > 2048)
+		return false;
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(published_on)) return false;
+	const date = new Date(published_on);
+	if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== published_on)
+		return false;
+	if (!source_url) return true;
+	const source = URL.parse(source_url);
+	return source?.protocol === "https:" || source?.protocol === "http:";
+}
+
+async function savePost(request: Request, url: URL, slug?: string): Promise<Response> {
+	const data = await request.formData().catch(() => null);
+	if (!data) return new Response("글 양식을 읽을 수 없습니다.", { status: 400 });
+
+	const post: Post = {
+		slug: slug ?? crypto.randomUUID(),
+		title: readField(data, "title"),
+		body: readField(data, "body"),
+		source_url: readField(data, "source_url"),
+		published_on: readField(data, "published_on"),
+	};
+
+	if (!validPost(post))
+		return postForm(post, slug !== undefined, "제목, 날짜, 본문과 원문 URL을 확인해 주세요.", 400);
+
+	const statement = slug
+		? "UPDATE posts SET title = ?, body = ?, source_url = ?, published_on = ? WHERE slug = ?"
+		: "INSERT INTO posts (title, body, source_url, published_on, slug) VALUES (?, ?, ?, ?, ?)";
+	const result = await env.POSTS.prepare(statement)
+		.bind(post.title, post.body, post.source_url, post.published_on, post.slug)
+		.run();
+	if (!result.meta.changes) return notFound();
+	return Response.redirect(new URL(`/posts/${post.slug}`, url).href, 303);
+}
+
+async function admin(request: Request, url: URL): Promise<Response> {
+	const denied = adminAuthorization(request);
+	if (denied) return denied;
+	const { pathname } = url;
+	if (request.method === "POST" && request.headers.get("Origin") !== url.origin) {
+		return new Response("Forbidden", { status: 403 });
+	}
+
+	if (request.method === "GET" && pathname === "/admin") {
+		return page(
+			"글 관리",
+			`<section class="admin"><h1>글 관리</h1>
+<p><a class="button" href="/admin/posts/new">새 글</a></p>${postList(await listPosts(), true)}</section>`,
+			200,
+			true,
+		);
+	}
+	if (request.method === "GET" && pathname === "/admin/posts/new") {
+		return postForm(
+			{
+				slug: "",
+				title: "",
+				body: "",
+				source_url: "",
+				published_on: new Date().toISOString().slice(0, 10),
+			},
+			false,
+		);
+	}
+	if (request.method === "POST" && pathname === "/admin/posts") return savePost(request, url);
+
+	const path = /^\/admin\/posts\/([a-z0-9-]+)(\/delete)?$/.exec(pathname);
+	if (!path) return notFound();
+	const [, slug, deleting] = path;
+
+	if (request.method === "POST" && deleting) {
+		const result = await env.POSTS.prepare("DELETE FROM posts WHERE slug = ?").bind(slug).run();
+		return result.meta.changes ? Response.redirect(new URL("/admin", url).href, 303) : notFound();
+	}
+	if (request.method === "POST") return savePost(request, url, slug);
+	if (request.method !== "GET") return notFound();
+
+	const post = await findPost(slug);
+	if (!post) return notFound();
+	if (!deleting) return postForm(post, true);
+	return page(
+		"글 삭제",
+		`<section class="admin"><h1>글 삭제</h1>
+<p>“${escape(post.title)}” 글을 삭제하시겠어요?</p>
+<form class="actions" method="post" action="/admin/posts/${encodeURIComponent(slug)}/delete">
+<button class="danger">삭제</button><a href="/admin/posts/${encodeURIComponent(slug)}">취소</a></form></section>`,
+		200,
+		true,
+	);
 }
 
 export default {
 	async fetch(request: Request): Promise<Response> {
-		const { pathname } = new URL(request.url);
+		const url = new URL(request.url);
+		const { pathname } = url;
+		if (pathname === "/admin" || pathname.startsWith("/admin/")) return admin(request, url);
 
-		if (pathname === "/") {
-			return new Response(`Hello ${env.WORLD}!`);
+		if (request.method === "GET" && pathname === "/") {
+			return page(
+				"홈",
+				`<header class="hero"><h1>일본어 독해 노트</h1>
+<p>일본어로 읽은 IT·비즈니스 기사와 공부한 표현을 기록합니다.</p></header>
+<section aria-labelledby="recent"><h2 id="recent">최근 글</h2>${postList(await listPosts())}</section>`,
+			);
 		}
 
 		const postPath = /^\/posts\/([a-z0-9-]+)$/.exec(pathname);
 		if (request.method === "GET" && postPath) {
-			const post = await env.POSTS.prepare(
-				"SELECT title, body, source_url, published_on FROM posts WHERE slug = ?",
-			).bind(postPath[1]).first<Post>();
-			return post ? renderPost(post) : new Response("Post not found", { status: 404 });
+			const post = await findPost(postPath[1]);
+			return post ? renderPost(post) : notFound();
 		}
-
-		if (pathname === "/api/posts" && request.method === "POST") {
-			const post = await request.json<{ title?: unknown; body?: unknown }>().catch(() => null);
-			if (
-				typeof post?.title !== "string" ||
-				typeof post?.body !== "string" ||
-				!post.title.trim() ||
-				!post.body.trim()
-			) {
-				return Response.json({ error: "title and body are required" }, { status: 400 });
-			}
-
-			return Response.json({
-				received: { title: post.title, body: post.body },
-				saved: false,
-			});
-		}
-
-		return Response.json({ error: "Not found" }, { status: 404 });
+		return notFound();
 	},
 } satisfies ExportedHandler;

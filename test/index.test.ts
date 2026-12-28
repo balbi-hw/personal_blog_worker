@@ -1,8 +1,64 @@
-import { exports } from "cloudflare:workers";
+import { env, exports, withEnv } from "cloudflare:workers";
 import { expect, it } from "vite-plus/test";
+import worker from "../src/index";
 
-it("responds using the configured Worker binding", async () => {
+it("renders the post index and links to published posts", async () => {
+	await env.POSTS.exec(
+		"CREATE TABLE IF NOT EXISTS posts (slug TEXT PRIMARY KEY, title TEXT, body TEXT, source_url TEXT, published_on TEXT)",
+	);
+	await env.POSTS.prepare("INSERT INTO posts VALUES (?, ?, ?, ?, ?)")
+		.bind("sample", "Sample & post", "Markdown body", "", "2026-12-28")
+		.run();
 	const response = await exports.default.fetch("https://example.com/");
 	expect(response.status).toBe(200);
-	expect(await response.text()).toBe("Hello World!");
+	const html = await response.text();
+	expect(html).toContain('href="/posts/sample"');
+	expect(html).toContain("Sample &amp; post");
+});
+
+it("creates, updates and deletes a post through authenticated admin forms", async () => {
+	await env.POSTS.exec(
+		"CREATE TABLE IF NOT EXISTS posts (slug TEXT PRIMARY KEY, title TEXT, body TEXT, source_url TEXT, published_on TEXT)",
+	);
+	await withEnv({ POSTS: env.POSTS, ADMIN_PASSWORD: "local-crud-test" }, async () => {
+		const base = "https://example.com";
+		const authorization = `Basic ${btoa("admin:local-crud-test")}`;
+		const send = (path: string, title?: string) =>
+			worker.fetch(
+				new Request(base + path, {
+					method: "POST",
+					headers: { authorization, origin: base },
+					body: new URLSearchParams({
+						title: title ?? "",
+						body: "**Markdown** body",
+						source_url: "",
+						published_on: "2026-12-28",
+					}),
+				}),
+			);
+
+		expect((await worker.fetch(new Request(base + "/admin"))).status).toBe(401);
+		const blocked = await worker.fetch(
+			new Request(base + "/admin/posts", {
+				method: "POST",
+				headers: { authorization, origin: "https://elsewhere.example" },
+			}),
+		);
+		expect(blocked.status).toBe(403);
+
+		const created = await send("/admin/posts", "First title");
+		expect(created.status).toBe(303);
+		const url = created.headers.get("Location") ?? "";
+		const slug = new URL(url).pathname.split("/").pop();
+		const post = await worker.fetch(new Request(url));
+		expect(await post.text()).toContain("<strong>Markdown</strong>");
+
+		const updated = await send(`/admin/posts/${slug}`, "Updated title");
+		expect(updated.status).toBe(303);
+		expect(await (await worker.fetch(new Request(url))).text()).toContain("Updated title");
+
+		const deleted = await send(`/admin/posts/${slug}/delete`);
+		expect(deleted.status).toBe(303);
+		expect((await worker.fetch(new Request(url))).status).toBe(404);
+	});
 });
