@@ -2,6 +2,44 @@ import { env, exports, withEnv } from "cloudflare:workers";
 import { expect, it } from "vite-plus/test";
 import worker from "../src/index";
 
+it("allows a publisher token to list and create posts without admin access", async () => {
+	await env.POSTS.exec(
+		"CREATE TABLE IF NOT EXISTS posts (slug TEXT PRIMARY KEY, title TEXT, body TEXT, source_url TEXT, published_on TEXT, category TEXT DEFAULT '')",
+	);
+	await withEnv(
+		{
+			POSTS: env.POSTS,
+			ADMIN_PASSWORD: "local-admin-test",
+			BLOG_PUBLISH_TOKEN: "local-publisher-test",
+		},
+		async () => {
+			const base = "https://example.com";
+			const endpoint = base + "/api/publish/posts";
+			const headers = { authorization: "Bearer local-publisher-test" };
+			expect((await worker.fetch(new Request(endpoint, { method: "POST" }))).status).toBe(401);
+			expect((await worker.fetch(new Request(base + "/admin", { headers }))).status).toBe(401);
+			const created = await worker.fetch(
+				new Request(endpoint, {
+					method: "POST",
+					headers,
+					body: new URLSearchParams({
+						title: "Publisher test",
+						body: "Test body",
+						published_on: "2026-12-30",
+					}),
+				}),
+			);
+			expect(created.status).toBe(303);
+			const response = await worker.fetch(new Request(endpoint, { headers }));
+			expect(await response.json()).toMatchObject({
+				posts: expect.arrayContaining([
+					expect.objectContaining({ title: "Publisher test", published_on: "2026-12-30" }),
+				]),
+			});
+		},
+	);
+});
+
 it("renders the post index and links to published posts", async () => {
 	await env.POSTS.exec(
 		"CREATE TABLE IF NOT EXISTS posts (slug TEXT PRIMARY KEY, title TEXT, body TEXT, source_url TEXT, published_on TEXT, category TEXT DEFAULT '')",

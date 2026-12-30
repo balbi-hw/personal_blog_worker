@@ -74,14 +74,17 @@ function notFound(): Response {
 	);
 }
 
+function matchesAuthorization(request: Request, authorization: string): boolean {
+	const expected = new TextEncoder().encode(authorization);
+	const provided = new TextEncoder().encode(request.headers.get("Authorization") ?? "");
+	return expected.length === provided.length && crypto.subtle.timingSafeEqual(expected, provided);
+}
+
 function adminAuthorization(request: Request): Response | null {
 	const { ADMIN_PASSWORD } = env as typeof env & { ADMIN_PASSWORD?: string };
 	if (!ADMIN_PASSWORD) return new Response("관리자 설정이 필요합니다.", { status: 503 });
 	const bytes = new TextEncoder().encode(`admin:${ADMIN_PASSWORD}`);
-	const expected = new TextEncoder().encode(`Basic ${btoa(String.fromCharCode(...bytes))}`);
-	const provided = new TextEncoder().encode(request.headers.get("Authorization") ?? "");
-	if (expected.length === provided.length && crypto.subtle.timingSafeEqual(expected, provided))
-		return null;
+	if (matchesAuthorization(request, `Basic ${btoa(String.fromCharCode(...bytes))}`)) return null;
 	return new Response("관리자 인증이 필요합니다.", {
 		status: 401,
 		headers: {
@@ -196,10 +199,32 @@ async function admin(request: Request, url: URL): Promise<Response> {
 	);
 }
 
+async function publisher(request: Request, url: URL): Promise<Response> {
+	const { BLOG_PUBLISH_TOKEN } = env as typeof env & { BLOG_PUBLISH_TOKEN?: string };
+	if (!BLOG_PUBLISH_TOKEN) return notFound();
+	if (!matchesAuthorization(request, `Bearer ${BLOG_PUBLISH_TOKEN}`)) {
+		return new Response("Publisher authentication required", {
+			status: 401,
+			headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
+		});
+	}
+	if (request.method === "GET") {
+		return Response.json(
+			{ posts: await listPosts() },
+			{
+				headers: { "Cache-Control": "no-store" },
+			},
+		);
+	}
+	if (request.method === "POST") return savePost(request, url);
+	return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
+}
+
 export default {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		const { pathname } = url;
+		if (pathname === "/api/publish/posts") return publisher(request, url);
 		if (pathname === "/admin" || pathname.startsWith("/admin/")) return admin(request, url);
 
 		if (request.method === "GET" && pathname === "/") {
